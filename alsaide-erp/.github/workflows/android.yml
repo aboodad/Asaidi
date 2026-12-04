@@ -1,0 +1,112 @@
+name: Android APK
+
+# Builds "السعيد ERP" as an installable APK on every push to main, and on demand.
+# The APK is attached to the run (Artifacts) and published as a GitHub Release.
+#
+# Signing (so each new APK installs over the previous one as an update) needs two
+# repository secrets: ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD (key alias "alsaide").
+# Without them the workflow still produces an installable APK signed with a temporary key.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      # Works whether the project sits at the repository root or inside a folder (e.g. alsaide-erp/).
+      - name: Locate project
+        run: |
+          if [ ! -f package.json ]; then
+            dir=$(dirname "$(find . -name capacitor.config.json -not -path '*/node_modules/*' | head -1)")
+            if [ -z "$dir" ] || [ "$dir" = "." ]; then echo "::error::capacitor.config.json not found in the repository"; exit 1; fi
+            echo "Project found in $dir"
+            shopt -s dotglob
+            for f in "$dir"/*; do [ "$(basename "$f")" = ".github" ] || mv "$f" .; done
+          fi
+          ls -la
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # No Gradle cache here: the Android project is generated later in this job.
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install
+        run: npm install --no-audit --no-fund
+
+      - name: Build web app (Android target)
+        run: npx vite build --mode android
+
+      - name: Create Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          python3 mobile/prepare-android.py
+          npx cap sync android
+
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "Using the permanent signing key from repository secrets."
+          else
+            # Temporary key for this run only: the APK installs, but a later build will not update it in place.
+            KEYSTORE_PASSWORD="temp-$(openssl rand -hex 12)"
+            echo "::add-mask::$KEYSTORE_PASSWORD"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -alias alsaide -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" -storetype PKCS12 \
+              -dname "CN=Alsaide ERP, O=Alsaide Library, C=YE"
+            echo "::warning::Signing secrets are not set: this APK uses a temporary key and future builds will not install over it."
+          fi
+          {
+            echo "ALSAIDE_KEYSTORE=$RUNNER_TEMP/release.jks"
+            echo "ALSAIDE_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "ALSAIDE_KEY_ALIAS=alsaide"
+            echo "ALSAIDE_KEY_PASSWORD=$KEYSTORE_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Build signed APK
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Rename
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/Alsaide-ERP-3.0.${{ github.run_number }}.apk"
+          ls -la out
+          echo "### APK size: $(du -h out/*.apk | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Alsaide-ERP-apk
+          path: out/*.apk
+          retention-days: 30
+
+      - name: GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.0.${{ github.run_number }}
+          name: السعيد ERP 3.0.${{ github.run_number }}
+          files: out/*.apk
+          body: |
+            نسخة أندرويد من نظام مكتبة السعيد.
+            تعمل على أندرويد 6 فأحدث. التحديثات تُثبَّت فوق النسخة السابقة دون حذف البيانات.

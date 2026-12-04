@@ -1,0 +1,13 @@
+{
+  "appId": "com.alsaide.erp",
+  "appName": "السعيد ERP",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
